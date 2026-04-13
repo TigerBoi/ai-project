@@ -1,0 +1,272 @@
+import cv2
+import os
+import base64
+import threading
+from openai import OpenAI
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from google.auth.transport.requests import Request
+from googleapiclient.discovery import build
+DefaultTZ="America/Los_Angeles"
+SCOPES = ["https://www.googleapis.com/auth/calendar"]
+DEDUP_FILE = "created_event_fingerprints.json"
+client = OpenAI(api_key="cant show api key sorry")
+capture_requested = False
+
+def wait_for_input():
+    global capture_requested
+    ans = input("Type 's' to capture and analyze once, or 'q' to quit:\n").strip().lower()
+    if ans == "s":
+        capture_requested = True
+    elif ans == "q":
+        capture_requested = "quit"
+def get_calendar_service():
+    creds = None
+
+
+    if os.path.exists("token.json"):
+        creds = Credentials.from_authorized_user_file("token.json", SCOPES)
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            flow = InstalledAppFlow.from_client_secrets_file("credentials.json", SCOPES)
+            creds = flow.run_local_server(port=0)
+
+
+        with open("token.json", "w") as token_file:
+            token_file.write(creds.to_json())
+
+    return build("calendar", "v3", credentials=creds)
+
+
+def analyze_frame_with_gpt(frame, question="""
+You are given an image of a physical calendar.
+
+Extract ONLY events that are clearly visible.
+
+Rules:
+- Do NOT guess missing information.
+- If a field is not explicitly visible, set it to null.
+- If the year is not visible, set year to null and add a warning.
+- If time is ambiguous (e.g., "6" without AM/PM), set start_time/end_time to null and add a warning.
+- If no timezone is visible, set timezone to America/Los_Angeles.
+- If no year is present, set the year to 2026
+- Do NOT invent locations.
+- Do NOT merge separate events.
+- If handwriting is unclear, skip the event and add a warning.
+- If more than 20 events are detected, limit output to 20 and add a warning.
+
+Output STRICT JSON only. No explanation. No extra text.
+
+Use this exact schema:
+
+{
+  "events": [
+    {
+      "title": string or null,
+      "date": "YYYY-MM-DD" or null,
+      "start_time": "HH:MM" (24h) or null,
+      "end_time": "HH:MM" (24h) or null,
+      "timezone": string or null,
+      "location": string or null,
+      "notes": string or null,
+      "confidence": number between 0 and 1
+    }
+  ],
+  "warnings": [string]
+}"""):
+    # Encode frame as JPG in memory
+    ok, buf = cv2.imencode(".jpg", frame)
+    if not ok:
+        raise RuntimeError("Failed to encode image")
+
+    b64 = base64.b64encode(buf).decode("utf-8")
+
+    # Send to a vision-capable model
+    resp = client.chat.completions.create(
+        model="gpt-5-mini",  
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": question},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+            ],
+        }],
+    )
+    return resp.choices[0].message.content
+def to_rfc3339(date_str: str, time_str: str, tz: str) -> dict:
+    # Google accepts RFC3339 + timeZone separately; dateTime can be local time string.
+    # Example: "2026-03-30T12:00:00"
+    return {"dateTime": f"{date_str}T{time_str}:00", "timeZone": tz}
+DEFAULT_TZ = "America/Los_Angeles"
+
+def to_rfc3339(date_str: str, time_str: str, tz: str) -> dict:
+    return {"dateTime": f"{date_str}T{time_str}:00", "timeZone": tz}
+
+def load_fingerprints(path: str = DEDUP_FILE) -> set:
+    if not os.path.exists(path):
+        return set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return set(data.get("fingerprints", []))
+    except Exception:
+        return set()
+
+def save_fingerprints(fps: set, path: str = DEDUP_FILE):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"fingerprints": sorted(list(fps))}, f, indent=2)
+
+def fingerprint_event(title, date, start_time, end_time, tz, location):
+    # stable string; null-safe
+    key = "|".join([
+        (title or "").strip().lower(),
+        (date or "").strip(),
+        (start_time or "").strip(),
+        (end_time or "").strip(),
+        (tz or "").strip(),
+        (location or "").strip().lower(),
+    ])
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+def next_day(date_str: str) -> str:
+    d = datetime.date.fromisoformat(date_str)
+    return (d + datetime.timedelta(days=1)).isoformat()
+
+def create_events_from_ai_json(service, ai_result: dict, calendar_id: str = "primary", conf_threshold: float = 0.8):
+    created_links = []
+    skipped = []
+    warnings = ai_result.get("warnings", [])
+
+    # Ask timezone once
+    print(f"Default timezone is {DEFAULT_TZ}. Type 'y' to use it, or enter a new TZ like America/New_York:")
+    tz_input = input().strip()
+    run_tz = DEFAULT_TZ if tz_input.lower() in ("y", "") else tz_input
+
+    # Load prior fingerprints for dedupe
+    fps = load_fingerprints()
+
+    events = ai_result.get("events", [])
+    for i, e in enumerate(events):
+        # Confidence gate
+        try:
+            conf = float(e.get("confidence", 1.0) or 1.0)
+        except Exception:
+            conf = 1.0
+        if conf < conf_threshold:
+            skipped.append((i, f"Low confidence ({conf})"))
+            continue
+
+        title = (e.get("title") or "").strip() or None
+        date = (e.get("date") or "").strip() or None
+        start_time = (e.get("start_time") or "").strip() or None
+        end_time = (e.get("end_time") or "").strip() or None
+        tz = (e.get("timezone") or "").strip() or run_tz
+        location = (e.get("location") or None)
+        notes = (e.get("notes") or None)
+
+        # Require title + date at minimum
+        if not title or not date:
+            skipped.append((i, "Missing title or date"))
+            continue
+
+        # If time is missing, ask if they want all-day or manual input
+        is_all_day = False
+        if not start_time or not end_time:
+            print(f"[Event {i}] Times missing for '{title}' on {date}.")
+            print("Type 'a' for all-day, 'm' to manually enter times, or Enter to skip:")
+            choice = input().strip().lower()
+            if choice == "a":
+                is_all_day = True
+            elif choice == "m":
+                if not start_time:
+                    print("Enter start_time HH:MM (24h):")
+                    start_time = input().strip() or None
+                if not end_time:
+                    print("Enter end_time HH:MM (24h):")
+                    end_time = input().strip() or None
+                if not start_time or not end_time:
+                    skipped.append((i, "Missing start_time or end_time after manual entry"))
+                    continue
+            else:
+                skipped.append((i, "Skipped due to missing times"))
+                continue
+
+        # Build dedupe fingerprint (all-day uses empty times)
+        fp = fingerprint_event(title, date, start_time if not is_all_day else None, end_time if not is_all_day else None, tz, location)
+
+        if fp in fps:
+            skipped.append((i, "Duplicate (already created previously)"))
+            continue
+
+        # Build Google Calendar event body
+        if is_all_day:
+            body = {
+                "summary": title,
+                "start": {"date": date},
+                "end": {"date": next_day(date)},  # end date is exclusive
+            }
+        else:
+            # Validate time order
+            if end_time <= start_time:
+                skipped.append((i, f"End time ({end_time}) is not after start time ({start_time})"))
+                continue
+
+            body = {
+                "summary": title,
+                "start": to_rfc3339(date, start_time, tz),
+                "end": to_rfc3339(date, end_time, tz),
+            }
+
+        if location:
+            body["location"] = location
+        if notes:
+            body["description"] = notes
+
+        # Insert event
+        try:
+            created_event = service.events().insert(calendarId=calendar_id, body=body).execute()
+            link = created_event.get("htmlLink")
+            created_links.append(link)
+            fps.add(fp)
+            print(f"Created: {title} -> {link}")
+        except Exception as ex:
+            skipped.append((i, f"API error: {ex}"))
+
+    # Persist fingerprints after run
+    save_fingerprints(fps)
+
+cap = cv2.VideoCapture(0)
+if not cap.isOpened():
+    raise RuntimeError("Could not open webcam (check camera index/permissions).")
+
+print("Click the webcam window, then press 's' to capture+analyze once, or 'q' to quit.")
+
+# Start input listener thread
+threading.Thread(target=wait_for_input, daemon=True).start()
+
+print("Live feed running...")
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    cv2.imshow("Webcam", frame)
+
+    if capture_requested == True:
+        print("Processing frame...")
+        answer = analyze_frame_with_gpt(frame)
+        print("GPT says:", answer)
+        break
+
+    if capture_requested == "quit":
+        break
+
+    if cv2.waitKey(1) & 0xFF == 27:  # ESC as emergency exit
+        break
+
+cap.release()
+cv2.destroyAllWindows()
